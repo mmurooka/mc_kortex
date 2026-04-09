@@ -2,6 +2,56 @@
 #include <Eigen/src/Core/Matrix.h>
 #include <mc_rtc/DataStore.h>
 
+#include <algorithm>
+
+namespace
+{
+
+struct GripperScale
+{
+  double open_q;
+  double close_q;
+  double q_range;
+};
+
+GripperScale gripperScale(const mc_rbdyn::Robot & robot)
+{
+  const auto & gripper = robot.gripper("gripper");
+  const auto & active_joints = gripper.activeJoints();
+  if(active_joints.empty())
+  {
+    mc_rtc::log::error_and_throw<std::runtime_error>("[mc_kortex] Gripper has no active joint");
+  }
+
+  const auto joint_index = robot.jointIndexByName(active_joints.front());
+  const double ql = robot.ql()[joint_index][0];
+  const double qu = robot.qu()[joint_index][0];
+  const double open_q = gripper.reversed() ? ql : qu;
+  const double close_q = gripper.reversed() ? qu : ql;
+  return {open_q, close_q, close_q - open_q};
+}
+
+double qToKortexGripperPosition(const mc_rbdyn::Robot & robot, double q)
+{
+  const auto scale = gripperScale(robot);
+  if(std::abs(scale.q_range) < 1e-9) { return 0.0; }
+  return std::clamp((q - scale.open_q) / scale.q_range * 100.0, 0.0, 100.0);
+}
+
+double kortexGripperPositionToQ(const mc_rbdyn::Robot & robot, double position)
+{
+  const auto scale = gripperScale(robot);
+  return scale.open_q + std::clamp(position, 0.0, 100.0) / 100.0 * scale.q_range;
+}
+
+double kortexGripperVelocityToQdot(const mc_rbdyn::Robot & robot, double velocity)
+{
+  const auto scale = gripperScale(robot);
+  return velocity / 100.0 * scale.q_range;
+}
+
+} // namespace
+
 namespace mc_kinova {
 
 KinovaRobot::KinovaRobot(const std::string &name, const std::string &ip_address,
@@ -269,7 +319,7 @@ void KinovaRobot::init(mc_control::MCGlobalController &gc,
   m_actuator_count = m_base->GetActuatorCount().count();
   gripper_idx = 0;
   if (gripper_enabled) {
-    gripper_idx = m_actuator_count + 1;
+    gripper_idx = m_actuator_count;
   }
   mc_rtc::log::info("[mc_kortex] {} robot has {} actuators", m_name,
                     m_actuator_count + (gripper_enabled ? 1 : 0));
@@ -719,7 +769,8 @@ bool KinovaRobot::sendCommand(mc_rbdyn::Robot &robot, bool &running) {
   }
 
   if (gripper_enabled) {
-    float gripper_target = robot.gripper("gripper").q()[0] * 100.0;
+    float gripper_target =
+        static_cast<float>(qToKortexGripperPosition(robot, robot.gripper("gripper").q()[0]));
     float gripper_velocity_target =
         fabs(gripper_target - gripper_position) * 2.2; //*0.001;
     if (gripper_velocity_target > 100.0)
@@ -829,8 +880,8 @@ void KinovaRobot::updateSensors(mc_control::MCGlobalController &gc) {
       gripper_velocity = inter.gripper_feedback().motor()[0].velocity();
     }
 
-    q[gripper_idx] = jointPoseToRad(gripper_idx, gripper_position);
-    qdot[gripper_idx] = mc_rtc::constants::toRad(gripper_velocity);
+    q[gripper_idx] = kortexGripperPositionToQ(robot, gripper_position);
+    qdot[gripper_idx] = kortexGripperVelocityToQdot(robot, gripper_velocity);
     tau[gripper_idx] = 0.0;
     // m_tau_sensor(gripper_idx) = tau[gripper_idx];
     // m_current_measurement(gripper_idx) =
